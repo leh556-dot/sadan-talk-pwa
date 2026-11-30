@@ -152,6 +152,10 @@
     attach: [],               // 전송 대기 중인 첨부 [{file,name,size,mime,thumb}]
     uploading: false,         // 첨부 업로드 진행 중
     loading: false,
+    connOk: null,             // null = 아직 확인 전(연결됨이라고 먼저 표시하지 않는다) · true = 읽기 성공 · false = 실패
+    lastLoad: 0,              // 마지막으로 시트를 실제로 읽은 시각
+    readOk: false,            // 이번 불러오기에서 시트 읽기가 하나라도 성공했는지
+    roomErr: {},              // roomId -> 마지막 읽기 오류 메시지
     unread: {},
     pendingNew: 0,
     skin: loadStoredSkin(),     // 오피스 테마: day · sakura · night
@@ -298,21 +302,24 @@
       if (window.SADAN_GAS_MODE) return this.callGas(withToken);
 
       const url = state.config.gasUrl;
-      if (!url) throw new Error('Apps Script 웹앱 URL이 없습니다.');
+      if (!url) throw new Error('Apps Script 웹앱 URL이 없습니다. 설정에서 배포 주소(/exec)를 넣어 주세요.');
+      let res;
       if (payload.action === 'read' || payload.action === 'tabs') {
         const q = new URLSearchParams(withToken);
-        const res = await fetch(url + (url.includes('?') ? '&' : '?') + q.toString(), {
+        res = await fetchTimed(url + (url.includes('?') ? '&' : '?') + q.toString(), {
           method: 'GET', redirect: 'follow', cache: 'no-store'
         });
-        return unwrap(await res.text());
+      } else {
+        // POST는 CORS 프리플라이트를 피하려고 text/plain으로 보낸다(GAS 규약).
+        res = await fetchTimed(url, {
+          method: 'POST', redirect: 'follow', cache: 'no-store',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(withToken)
+        });
       }
-      // POST는 CORS 프리플라이트를 피하려고 text/plain으로 보낸다(GAS 규약).
-      const res = await fetch(url, {
-        method: 'POST', redirect: 'follow', cache: 'no-store',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(withToken)
-      });
-      return unwrap(await res.text());
+      const text = await res.text();
+      if (!res.ok) throw new Error(httpErrorText(res.status, text));
+      return unwrap(text);
     },
 
     async ping() {
@@ -335,21 +342,68 @@
           reject(new Error('Apps Script 실행 환경이 아닙니다.'));
           return;
         }
+        // google.script.run에는 취소 기능이 없어, 응답이 없을 때 영원히 기다리지 않도록 타이머로 끊는다.
+        const timer = setTimeout(() => {
+          reject(new Error('Apps Script 응답이 ' + Math.round(CALL_TIMEOUT_MS / 1000) + '초 안에 오지 않았습니다.'));
+        }, CALL_TIMEOUT_MS);
         window.google.script.run
           .withSuccessHandler((txt) => {
+            clearTimeout(timer);
             try { resolve(unwrap(typeof txt === 'string' ? txt : JSON.stringify(txt))); }
             catch (e) { reject(e); }
           })
-          .withFailureHandler((err) => reject(new Error((err && err.message) || 'Apps Script 오류')))
+          .withFailureHandler((err) => {
+            clearTimeout(timer);
+            reject(new Error((err && err.message) || 'Apps Script 오류'));
+          })
           .apiCall(JSON.stringify(payload));
       });
     }
   };
 
+  // 응답을 영원히 기다리지 않는다 — 폰에서 요청이 끊기면 화면이 '불러오는 중…'에 갇히던 원인.
+  const CALL_TIMEOUT_MS = 20000;
+  async function fetchTimed(url, opts) {
+    if (typeof AbortController === 'undefined') return fetch(url, opts);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) { /* ignore */ } }, CALL_TIMEOUT_MS);
+    try {
+      return await fetch(url, Object.assign({}, opts, { signal: ctrl.signal }));
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error('응답이 ' + Math.round(CALL_TIMEOUT_MS / 1000) + '초 안에 오지 않았습니다(네트워크 지연 또는 시트 읽기 한도).');
+      }
+      throw new Error('네트워크 오류: ' + ((err && err.message) || '연결 실패') + ' — 인터넷 연결을 확인하세요.');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // HTTP 오류일 때 원인을 사람이 읽을 수 있게 바꾼다.
+  function httpErrorText(status, text) {
+    const t = String(text || '').trim();
+    if (/accounts\.google\.com|ServiceLogin|로그인이 필요/.test(t)) {
+      return 'HTTP ' + status + ' — 웹앱이 로그인 화면을 돌려줬습니다. 배포 액세스 권한을 “모든 사용자”로 다시 배포하세요.';
+    }
+    if (/Script function not found/i.test(t)) {
+      return 'HTTP ' + status + ' — 웹앱에 doGet 함수가 없습니다(Code.gs를 새 버전으로 다시 배포).';
+    }
+    if (/<(?:!doctype|html)/i.test(t)) {
+      return 'HTTP ' + status + ' — 웹앱이 JSON 대신 HTML 오류 페이지를 돌려줬습니다(배포 URL·액세스 권한 확인).';
+    }
+    return 'HTTP ' + status + ' — ' + (t.slice(0, 140) || '응답 본문 없음');
+  }
+
   function unwrap(text) {
     let j;
     try { j = JSON.parse(text); }
-    catch (e) { throw new Error('서버 응답을 읽지 못했습니다. 배포 URL(/exec)과 액세스 권한(모든 사용자)을 확인하세요.'); }
+    catch (e) {
+      const t = String(text || '').trim();
+      if (/<(?:!doctype|html)/i.test(t)) {
+        throw new Error('웹앱이 JSON 대신 HTML 페이지를 돌려줬습니다 — 배포 URL(/exec)과 액세스 권한(모든 사용자)을 확인하세요.');
+      }
+      throw new Error('서버 응답을 읽지 못했습니다. 배포 URL(/exec)과 액세스 권한(모든 사용자)을 확인하세요.');
+    }
     if (j && j.ok === false) throw new Error(j.error || '서버 오류');
     return j;
   }
@@ -514,28 +568,79 @@
   }
 
   async function loadRoom(room, opts = {}) {
-    const limit = opts.limit || 80;
-    const groups = activeTabs(room);
-    const chunks = await Promise.all(groups.map(g =>
-      api.read(g.sheet, g.tabs, limit)
-        .then(list => ({ ok: true, list }))
-        .catch(err => { console.warn(err); return { ok: false, err }; })
-    ));
-    // 모두 실패했으면 '기록 없음'으로 그리지 말고 오류를 올린다(성공한 응답이 하나도 없을 때만).
-    if (groups.length && chunks.every(c => !c.ok)) {
-      const err = (chunks.find(c => !c.ok) || {}).err;
-      throw new Error((err && err.message) || '시트를 읽지 못했습니다.');
+    const fresh = !!opts.fresh;
+    let msgs = [];
+    if (state.tabFilter && (room.sources || []).length) {
+      // 방 메뉴에서 탭 하나만 고른 경우
+      const [sk, tab] = state.tabFilter.split('|');
+      const rows = await readSheet(sk, [tab], fresh);
+      msgs = rows.filter(m => m.tab === tab);
+    } else if ((room.sources || []).length) {
+      const sheets = [];
+      room.sources.forEach(s => { if (sheets.indexOf(s.sheet) < 0) sheets.push(s.sheet); });
+      const chunks = await Promise.all(sheets.map(async sk => {
+        try {
+          const rows = await readSheet(sk, fetchTabsFor(sk), fresh);
+          const allow = {};
+          room.sources.filter(s => s.sheet === sk).forEach(s => s.tabs.forEach(t => { allow[t] = 1; }));
+          return { ok: true, list: rows.filter(m => allow[m.tab]) };
+        } catch (err) {
+          console.warn('read ' + sk, err);
+          return { ok: false, err };
+        }
+      }));
+      // 모두 실패했으면 '기록 없음'으로 그리지 말고 오류를 올린다(성공한 응답이 하나도 없을 때만).
+      if (chunks.length && chunks.every(c => !c.ok)) {
+        const err = (chunks.find(c => !c.ok) || {}).err;
+        throw new Error((err && err.message) || '시트를 읽지 못했습니다.');
+      }
+      msgs = [].concat.apply([], chunks.filter(c => c.ok).map(c => c.list));
     }
-    let msgs = [].concat.apply([], chunks.filter(c => c.ok).map(c => c.list));
     const seenKeys = new Set();
     msgs = msgs.filter(m => { if (seenKeys.has(m.key)) return false; seenKeys.add(m.key); return true; });
     msgs.sort((a, b) => a.ts - b.ts || String(a.row).localeCompare(String(b.row)));
     annotate(msgs);
     state.rooms[room.id] = { msgs, at: Date.now() };
+    delete state.roomErr[room.id];
     // 오피스와 워크플로우는 같은 시트를 읽는다 — 한 번 받은 기록을 둘이 나눠 쓴다.
     if (room.kind === 'office' && state.rooms.workflow) state.rooms.workflow = state.rooms.office;
     if (room.kind === 'workflow') state.rooms.office = state.rooms.workflow;
     return msgs;
+  }
+
+  // 방들은 같은 시트를 여러 번 읽는다(전체/B사단/오피스/워크플로우…).
+  // 한 번 불러올 때 시트별로 딱 한 번만 요청하도록 탭 합집합을 만들고 결과를 잠깐 재사용한다.
+  function fetchTabsFor(sheetKey) {
+    const out = [];
+    ROOMS.forEach(r => (r.sources || []).forEach(s => {
+      if (s.sheet !== sheetKey) return;
+      s.tabs.forEach(t => { if (out.indexOf(t) < 0) out.push(t); });
+    }));
+    return out;
+  }
+  const READ_CACHE_MS = 15000;
+  const FAIL_CACHE_MS = 8000;
+  const readCache = new Map();   // 'sheet|tabs' -> { at, rows }
+  const failCache = new Map();   // 'sheet|tabs' -> { at, msg } — 실패한 읽기를 방마다 다시 찔러보지 않는다
+  function clearReadCache() { readCache.clear(); failCache.clear(); }
+  async function readSheet(sheetKey, tabs, fresh) {
+    if (!tabs || !tabs.length) return [];
+    const key = sheetKey + '|' + tabs.join('|');
+    const hit = readCache.get(key);
+    if (!fresh && hit && Date.now() - hit.at < READ_CACHE_MS) return hit.rows;
+    const missed = failCache.get(key);
+    if (!fresh && missed && Date.now() - missed.at < FAIL_CACHE_MS) throw new Error(missed.msg);
+    let rows;
+    try {
+      rows = await api.read(sheetKey, tabs, 80);
+    } catch (err) {
+      failCache.set(key, { at: Date.now(), msg: (err && err.message) || '시트를 읽지 못했습니다.' });
+      throw err;
+    }
+    failCache.delete(key);
+    readCache.set(key, { at: Date.now(), rows });
+    state.readOk = true;
+    return rows;
   }
 
   async function ensureRoom(roomId) {
@@ -585,6 +690,8 @@
         const tag = el('span', 'room-tabtag', (room.id === 'all' ? SHEETS[last.sheet].short + '·' : '') + last.tab);
         prev.appendChild(tag);
         prev.appendChild(el('span', '', last.title || last.body.slice(0, 40)));
+      } else if (state.roomErr[room.id]) {
+        prev.appendChild(el('span', 'room-err', '불러오기 실패 — ' + String(state.roomErr[room.id]).slice(0, 46)));
       } else {
         prev.appendChild(el('span', '', data ? '기록 없음' : '불러오는 중…'));
       }
@@ -2048,12 +2155,12 @@
      채널마다 '누가 쓰고 → 누구에게 주고 → 누가 올리는지' + 계정·현황·금지 사항을 한 장에,
      사람별 요약과 '시키면 안 되는 일'까지 같은 화면에서 본다. 시트를 읽지 않는 정적 지도다. */
   const MAP_BASIS = {
-    at: '2026-11-28 20:30',
-    by: 'Muse (사단장)',
+    at: '2026-11-30 13:00',
+    by: 'Muse (사단장) · 11-30 확정 변경 반영',
     title: '사단 채널별 담당 지도',
     survey: ['A-피클 148행', 'C피클 4행', 'Muse-B 710행', 'Pally 2,249행', 'Hark 838행', '부이-B 1,016행'],
-    todo: 'B피클·Instinct·부이·Folk·Grok·키링·뀨 전수조사는 미제출 — 그 부분은 Muse 보유 기록 기준([미확인])',
-    note: '이 문서는 정본이 아니다. 전수조사 마감(11-29 18:00) 후 종합 보고 때 갱신하고, 채널 담당이 바뀌면 고친다.'
+    todo: '전수조사 마감(11-29 18:00) 이후 갱신분 — 11-30 확정: D피클이 스마트스토어·도매꾹·스피드고 위탁판매 인수 / 당근 카페 본문 외부링크 전면 금지 / 체험단 디너의여왕 제외.',
+    note: '이 지도는 정본이 아니다. 채널 담당·금지가 바뀌면 이 화면을 고친다(시트를 읽지 않는 정적 지도).'
   };
 
   const MAP_GROUPS = [
@@ -2071,13 +2178,13 @@
     { id: 'muse', icon: '🎭', name: 'Muse', role: 'A사단장', band: 'A',
       line: '글로벌 기획·문서화·검수·납품 + 직접 제작(모든 이미지 #98 · 영상 조립 · OGQ 제출 · 공모전 제출 #48 · WP 직접 입력). 대원 자료를 종합해 완성품을 만든다.' },
     { id: 'a.pkl', icon: '🥒', name: 'A-피클', role: '피클 군단장', band: '피클',
-      line: '한국 현장 실행·발행 전담 — 실속템 블로그·당근 카페·스마트스토어·티스토리(일시정지)·실속템 인스타/틱톡/쇼츠 업로드·체험단 신청. 릴스/클립은 MP4+캡션 전달 후 라운 폰 게시(방식 혼재 — 건별 확인).' },
+      line: '한국 현장 실행·발행 전담 — 실속템 블로그·당근 카페·티스토리(일시정지)·실속템 인스타/틱톡/쇼츠 업로드·체험단 신청. 스마트스토어 자동 출고는 11-30부터 D피클 전담(중복 출고 방지로 일시정지). 릴스/클립은 MP4+캡션 전달 후 라운 폰 게시(방식 혼재 — 건별 확인).' },
     { id: 'b.pkl', icon: '🥒', name: 'B피클', role: '@laun8 · B사단 소속 피클', band: '피클',
       line: 'Studio Forme 4곳(Gumroad·Ko-fi·마플샵·툴디) + CTEE 전담 + 실속템 7호 블로그·인스타·리틀리. B사단 소속이면서 피클 군단 일원.' },
     { id: 'c.pkl', icon: '🥒', name: 'C피클', role: '@laun21 · A-피클 서포트', band: '피클',
       line: '건강 티스토리 매일 1편 발행 + 핀터 룸앤무드 1핀/일 + Studio Forme 에셋 가공·분할 + Python 팩트 그래프 + 사단 관제판. 게시 불가 채널: 인스타·OGQ·CTEE·Medium(미연동).' },
-    { id: 'd.pkl', icon: '🥒', name: 'D피클', role: '온보딩 중 · A-피클 서포트 예정', band: '피클', isNew: true,
-      line: '온보딩 중(지시문 작성 중, 별도 작업 중). A사단 소속, A-피클 서포트 예정. 계정 leh556@gmail.com + GitHub @leh556-dot. 담당: 대시보드·깃허브 정리, 메일·일정·공모전 추적 등.' },
+    { id: 'd.pkl', icon: '🥒', name: 'D피클', role: '스마트스토어·위탁판매 전담', band: '피클', isNew: true,
+      line: '2026-11-30부터 스마트스토어 「호오라」와 도매꾹·도매매·스피드고 위탁판매 전체를 정식 인수(A-피클 자동 출고는 중지). A사단 소속. 계정 leh556@gmail.com + GitHub @leh556-dot. 그 외 대시보드·깃허브 정리, 메일·일정·공모전 추적.' },
     { id: 'bmuse', icon: '🎭', name: 'B뮤즈', role: 'Muse-B · B사단장', band: 'B',
       line: 'B사단 지휘 + Studio Forme 전 채널(인스타·핀터·유튜브 쇼츠·Medium 초안). 외부 플랫폼 직접 업로드는 Studio Forme 채널만. 공모전 제출 안 함.' },
     { id: 'pklb', icon: '🥒', name: '피클-B', role: 'B사단 피클', band: 'B',
@@ -2161,11 +2268,11 @@
     { no: 7, group: 'sil', icon: '🥕', name: '당근 카페 (부산 짠테크 요정들)', where: 'cafe.daangn.com',
       account: '닉네임 알뜰부산러',
       writes: 'A-피클 직접 작성',
-      route: 'C피클이 티스토리 발행 글을 09:23 외부 유입과 연계',
+      route: 'A-피클이 직접 작성·발행 — 본문에 외부링크 없이 완결',
       posts: 'A-피클 (매일 09:23 · 19:27)',
-      status: '매일 2회 발행',
-      forbid: '당근 자동화·다계정·봇 절대 금지(약관 제17조②) · 부캐 중복 운영 금지.',
-      who: ['a.pkl', 'c.pkl'] },
+      status: '매일 2회 발행 · 11-30부터 본문 링크 0개',
+      forbid: '본문 외부링크 전면 금지(11-30 01:00 지시) — 티스토리·제휴(쿠팡·쇼핑커넥트)·공공기관 URL 전부. 출처는 기관명+문서명만. 당근 자동화·다계정·봇 절대 금지(약관 제17조②) · 부캐 중복 운영 금지.',
+      who: ['a.pkl'] },
     { no: 8, group: 'sil', icon: '📸', name: '실속템 인스타그램', where: '@silsoktem',
       account: '@silsoktem',
       writes: 'Muse 카드뉴스 제작(6호·7호 7장씩) + A-피클',
@@ -2255,13 +2362,13 @@
       forbid: '피클 완전 제외(#93) — 피클·Muse-B 경유 제출 요청 중단. Pally 이미지 절대 금지(#98).',
       who: ['muse', 'pally'] },
     { no: 19, group: 'sil', icon: '🏬', name: '스마트스토어 호오라', where: 'smartstore.naver.com (HOOHRA)',
-      account: 'leh556 (호오라)',
-      writes: 'A-피클 상품 자료 수집·정리 + Muse 기획·검수',
-      route: 'A-피클이 매일 루틴으로 등록(스피드고·도매매)',
-      posts: 'A-피클 (매일 08:47 및 지시 시)',
-      status: '10종 출고 + 라이브 확인 완료(2026-11-28) · 위탁판매',
-      forbid: '고마진 원칙 — 건당 순마진 5,000~8,000원 이상만.',
-      who: ['a.pkl', 'muse'] },
+      account: 'leh556 (호오라) · 스피드고 2.0 (도매꾹)',
+      writes: 'D피클이 상품 선별·자료·등록·출고 / Muse는 기획·검수',
+      route: 'D피클이 스피드고에서 스마트스토어만 선택해 전송(11-30 인수)',
+      posts: 'D피클 (11-30부터) · A-피클 자동 출고 루틴은 일시정지',
+      status: '판매중 925건(등록 한도 1,000 · 여유 75) · 11-30 D피클 인수·네이버 세션 연결 완료',
+      forbid: '고마진 원칙 — 순마진 5,000~8,000원 이상 AND 마진율 25% 이상. 상품명·대표이미지·상세페이지 1:1 일치 확인 필수. 한도 1,000개 — 미판매 정리로 800~900 유지, 판매이력 상품 삭제 금지.',
+      who: ['d.pkl', 'muse'] },
     { no: 20, group: 'ops', icon: '🎞️', name: '영상 제작 (숏폼·릴스 — 실속템·공모전)', where: 'ffmpeg · ASS 자막 · Qwen Sohee TTS',
       account: '—',
       writes: 'Muse 직접 조립(ffmpeg·ASS 자막·Qwen Sohee TTS) · 콘티·훅·품질은 Hark',
@@ -2283,8 +2390,8 @@
       writes: '찾기 = 피클·Hark·Muse (찾은 건 전부 보고, 선택은 라운)',
       route: '신청 → 후기는 신청자가 타로 블로그 체험단 카테고리에 작성',
       posts: '신청 = A-피클 + Hark + Muse(#95, 피클·Hark 신청분과 중복 제외)',
-      status: '오늘 신청 총 14건(09:26 크론 5 + 피클 9) · 다음 발표 11-30',
-      forbid: '음식 위주·화장품/뷰티 OK · 공부·학습류·안경류 제외 · 선결제 제외 · 별도 영상 게시 필수 제외 · 방문형은 부산 서면~하단 술집/밥집만.',
+      status: '11-30 확인 — 레뷰·리뷰노트·미블·11번가·리뷰플레이스·썱닷컴 신규 신청 다수 · 디너의여왕은 제외',
+      forbid: '음식 위주·화장품/뷰티 OK · 공부·학습류·안경류 제외 · 선결제 제외 · 별도 영상 게시 필수 제외 · 방문형은 부산 서면~하단 술집/밥집만. 디너의여왕 제외(11-30 10:50 라운 지시 — 전 건 영상 1개 필수).',
       who: ['a.pkl', 'hark', 'muse'] },
     { no: 23, group: 'sil', icon: '🔗', name: '리틀리', where: 'litt.ly/silsoktem',
       account: 'litt.ly/silsoktem',
@@ -2296,7 +2403,7 @@
       who: ['b.pkl'] },
     { no: 24, group: 'ops', icon: '🗂️', name: '사단 관제판·시트·노션 (내부 운영)', where: 'sadan-dashboard.pages.dev · GitHub @leh556-dot · Cloudflare Pages',
       account: 'A시트 Instinct 요청함 · 노션 Tasks DB',
-      writes: 'C피클 관제판 제작·3시간 동기화 · D피클(온보딩 중) 대시보드·깃허브 정리 담당',
+      writes: 'C피클 관제판 제작·3시간 동기화 · D피클 대시보드·깃허브 정리 + 스마트스토어 위탁판매',
       route: '시트 적재 = 노션 동시 적재(예외 없음) — A-피클이 노션 Tasks DB 관리',
       posts: '각 대원이 본인 탭에 결과 적재 · A-피클이 노션 관리',
       status: '보고는 낮에는 조용히 처리, 결정·예외만 보고. 매일 밤 22:00 하루치 전부 숫자로 보고',
@@ -2317,7 +2424,8 @@
     { what: '네이버 클립', who: ['muse', 'a.pkl', 'b.pkl', 'c.pkl'], owner: '안 함 (#96 · 쇼츠·틱톡·인스타 3곳만)' },
     { what: 'Gumroad 가격 변경', who: ['muse', 'a.pkl', 'b.pkl', 'c.pkl', 'bmuse'], owner: '라운 승인 후 실행' },
     { what: 'Adobe Stock 업로드', who: ['a.pkl', 'b.pkl', 'c.pkl', 'd.pkl', 'bmuse', 'pklb'], owner: '라운 직접' },
-    { what: '당근 자동화·다계정·봇', who: ['muse', 'a.pkl', 'b.pkl', 'c.pkl', 'd.pkl', 'pklb'], owner: '수동만 (약관 제17조②)' }
+    { what: '당근 자동화·다계정·봇', who: ['muse', 'a.pkl', 'b.pkl', 'c.pkl', 'd.pkl', 'pklb'], owner: '수동만 (약관 제17조②)' },
+    { what: '스마트스토어 등록·출고', who: ['a.pkl', 'muse', 'pklb', 'c.pkl'], owner: 'D피클 (11-30 인수 · A피클 자동 출고 일시정지)' }
   ];
 
   const mapChannelsOf = (pid) => MAP_CHANNELS.filter(c => (c.who || []).indexOf(pid) >= 0);
@@ -4173,14 +4281,15 @@
   async function refresh(opts = {}) {
     if (state.loading) return;
     state.loading = true;
+    state.readOk = false;
     const btn = $('#btnRefresh');
     btn.classList.add('spin');
     if (/기록 중/.test($('#composerStatus').textContent)) $('#composerStatus').textContent = '';
+    const room = roomById(state.roomId);
     try {
-      const room = roomById(state.roomId);
       const before = (state.rooms[room.id] || { msgs: [] }).msgs;
       const beforeKeys = new Set(before.map(m => m.key));
-      const msgs = await loadRoom(room, { limit: 80 });
+      const msgs = await loadRoom(room, { fresh: true });
       const added = msgs.filter(m => !beforeKeys.has(m.key));
       const isOffice = room.kind === 'office';
       const isWf = room.kind === 'workflow';
@@ -4203,15 +4312,49 @@
         toast('최신 상태로 새로고침했습니다.');
       }
       markSeen(room.id);
+      hideLoadError();
+      connAfterLoad(null);
     } catch (err) {
       console.error(err);
       toast(err.message || '불러오지 못했습니다.', true);
-      setConn(false);
+      state.roomErr[room.id] = err.message || '불러오지 못했습니다.';
+      renderRooms();
+      showLoadError(err.message || '불러오지 못했습니다.');
+      connAfterLoad(err);
     } finally {
       state.loading = false;
       btn.classList.remove('spin');
       schedulePoll();
     }
+  }
+
+  // 시트를 못 읽었을 때 화면 위에 이유를 남긴다(‘연결됨’으로 거짓 표시하지 않는다).
+  function showLoadError(msg) {
+    let n = $('#loadErr');
+    if (!n) {
+      n = el('div', 'load-err');
+      n.id = 'loadErr';
+      const box = $('#messages');
+      box.parentNode.insertBefore(n, box);
+    }
+    n.innerHTML = '';
+    n.appendChild(el('div', 'le-title', '시트 기록을 불러오지 못했습니다'));
+    n.appendChild(el('div', 'le-msg', msg));
+    const row = el('div', 'le-row');
+    const retry = el('button', 'btn small', '다시 시도');
+    retry.type = 'button';
+    retry.addEventListener('click', () => { hideLoadError(); refresh({ manual: true }); });
+    const diag = el('button', 'btn small ghost', '연결 진단·설정');
+    diag.type = 'button';
+    diag.addEventListener('click', openSettings);
+    row.appendChild(retry);
+    row.appendChild(diag);
+    n.appendChild(row);
+    n.hidden = false;
+  }
+  function hideLoadError() {
+    const n = $('#loadErr');
+    if (n) n.hidden = true;
   }
 
   function schedulePoll() {
@@ -4225,12 +4368,18 @@
     }, sec * 1000);
   }
 
-  function setConn(ok) {
+  function setConn(ok, msg) {
     const n = $('#connState');
+    const short = String(msg || '').replace(/\s+/g, ' ').slice(0, 70);
+    const cls = ok === null ? 'wait' : ok ? 'live' : 'off';
+    const label = ok === null ? '시트 확인 중…' : ok ? '시트 연결됨' : '연결 확인 필요';
     if (window.SADAN_GAS_MODE) {
-      n.className = 'conn ' + (ok ? 'live' : 'off');
-      n.textContent = ok ? '시트 연결됨' : '연결 확인 필요';
-      $('#modeText').textContent = 'Apps Script 단독 배포로 실행 중';
+      n.className = 'conn ' + cls;
+      n.textContent = label;
+      $('#modeText').textContent =
+        ok === false ? ('읽기 실패 — ' + (short || '원인 미상'))
+        : ok === null ? 'Apps Script 단독 배포 — 시트를 불러오는 중…'
+        : 'Apps Script 단독 배포로 실행 중' + (state.lastLoad ? ' · ' + fmtClock(state.lastLoad) + ' 갱신' : '');
       $('#btnModeToggle').textContent = '설정';
       return;
     }
@@ -4239,12 +4388,25 @@
       n.textContent = '데모 모드';
       $('#modeText').textContent = '데모 데이터로 둘러보는 중';
       $('#btnModeToggle').textContent = '연결하기';
-    } else {
-      n.className = 'conn ' + (ok ? 'live' : 'off');
-      n.textContent = ok ? '시트 연결됨' : '연결 확인 필요';
-      $('#modeText').textContent = ok ? 'Apps Script 웹앱과 연결됨' : '설정에서 연결을 확인하세요';
-      $('#btnModeToggle').textContent = '설정';
+      return;
     }
+    n.className = 'conn ' + cls;
+    n.textContent = label;
+    if (ok === true) {
+      $('#modeText').textContent = 'Apps Script 웹앱과 연결됨' + (state.lastLoad ? ' · ' + fmtClock(state.lastLoad) + ' 갱신' : '');
+    } else if (ok === null) {
+      $('#modeText').textContent = '시트에서 기록을 불러오는 중…';
+    } else {
+      $('#modeText').textContent = '읽기 실패 — ' + (short || '설정에서 연결을 확인하세요');
+    }
+    $('#btnModeToggle').textContent = '설정';
+  }
+
+  // 불러오기 결과를 하단 상태에 반영한다. 읽기가 한 번도 성공하지 않았으면 '연결됨'이라고 하지 않는다.
+  function connAfterLoad(err) {
+    if (err) { state.connOk = false; setConn(false, err.message); return; }
+    if (state.readOk) { state.connOk = true; state.lastLoad = Date.now(); setConn(true); return; }
+    setConn(state.connOk);
   }
 
   /* ───────── 입력/전송 ───────── */
@@ -4573,6 +4735,23 @@
       </div>`;
     wrap.appendChild(help);
 
+    // 연결 진단 — 안 되면 '왜' 안 되는지 화면에서 바로 보이게 한다.
+    const diagBox = el('div', 'field');
+    diagBox.appendChild(el('label', '', '연결 진단'));
+    const diagBtn = el('button', 'btn ghost small', '지금 연결 점검하기');
+    diagBtn.type = 'button';
+    diagBox.appendChild(diagBtn);
+    const diagOut = el('div', 'diag-out');
+    diagBox.appendChild(diagOut);
+    diagBtn.addEventListener('click', async () => {
+      diagBtn.disabled = true;
+      diagBtn.textContent = '점검 중…';
+      await diagnose(diagOut);
+      diagBtn.disabled = false;
+      diagBtn.textContent = '다시 점검';
+    });
+    wrap.appendChild(diagBox);
+
     openModal({
       title: '설정',
       body: wrap,
@@ -4590,10 +4769,13 @@
               try {
                 await api.ping();
                 saveConfig({ demo: false });
-                setConn(true);
-                toast('연결되었습니다.');
+                // ping이 됐다는 것만으로 '연결됨'이라고 하지 않는다 — 읽기까지 해봐야 한다.
+                state.connOk = null;
+                state.readOk = false;
+                applyMode();
+                toast('웹앱 응답 확인 — 이제 시트를 읽어 봅니다.');
               } catch (e) {
-                setConn(false);
+                setConn(false, e.message);
                 toast('연결하지 못했습니다: ' + e.message, true);
               }
             } else {
@@ -4602,16 +4784,74 @@
             btn.textContent = '저장';
             closeModal();
             applyMode();
-            await bootstrapData();
+            await bootstrapData({ fresh: true });
             // 샌드박스에서 첫 읽기가 일시적으로 실패하면 빈 화면이 남는다 → 한 번만 다시 시도.
-            if (api.isLive() && !((state.rooms[state.roomId] || {}).msgs || []).length) {
-              await new Promise(r => setTimeout(r, 700));
-              await bootstrapData();
+            if (api.isLive() && state.connOk === false) {
+              await new Promise(r => setTimeout(r, 1500));
+              await bootstrapData({ fresh: true });
             }
           }
         }
       ]
     });
+  }
+
+  // 연결 진단: ping → 탭 목록 → 실제 읽기까지 순서대로 찔러 보고 결과를 화면에 남긴다.
+  async function diagnose(host) {
+    host.innerHTML = '';
+    const cfg = state.config;
+    const head = el('div', 'diag-info');
+    head.textContent = (cfg.gasUrl ? '웹앱 ' + cfg.gasUrl.replace(/^https?:\/\//, '').slice(0, 56) : '웹앱 URL 없음') +
+      ' · 토큰 ' + (cfg.token ? cfg.token.length + '자' : '없음') +
+      (window.SADAN_GAS_MODE ? ' · GAS 단독 배포' : '');
+    host.appendChild(head);
+    const list = el('div', 'diag-list');
+    host.appendChild(list);
+
+    async function step(name, fn) {
+      const row = el('div', 'diag-row');
+      row.appendChild(el('span', 'diag-name', name + ' …'));
+      list.appendChild(row);
+      const t0 = Date.now();
+      try {
+        const info = await fn();
+        row.className = 'diag-row ok';
+        row.firstChild.textContent = '✓ ' + name + ' (' + (Date.now() - t0) + 'ms)' + (info ? ' — ' + info : '');
+      } catch (e) {
+        row.className = 'diag-row fail';
+        row.firstChild.textContent = '✗ ' + name + ' (' + (Date.now() - t0) + 'ms) — ' + ((e && e.message) || e);
+      }
+      return row.className.indexOf('ok') >= 0;
+    }
+
+    await step('웹앱 응답(ping)', async () => {
+      const r = await api.ping();
+      return (r && (r.time || r.sheet || r.version)) ? String(r.time || r.sheet || r.version) : '응답 정상';
+    });
+    await step('탭 목록 B사단', async () => {
+      const d = await api.call({ action: 'tabs', sheet: 'b' });
+      return ((d && d.tabs) || []).length + '개 탭';
+    });
+    await step('탭 목록 A사단', async () => {
+      const d = await api.call({ action: 'tabs', sheet: 'a' });
+      return ((d && d.tabs) || []).length + '개 탭';
+    });
+    await step('읽기 B사단·시트1 최근 3행', async () => {
+      const d = await api.call({ action: 'read', sheet: 'b', tabs: '시트1', limit: 3 });
+      const rows = (d && d.rows && d.rows['시트1']) || [];
+      return rows.length + '건';
+    });
+    await step('읽기 A사단·피클 최근 3행', async () => {
+      const d = await api.call({ action: 'read', sheet: 'a', tabs: '피클', limit: 3 });
+      const rows = (d && d.rows && d.rows['피클']) || [];
+      return rows.length + '건';
+    });
+    await step('읽기 A사단·D피클 최근 3행', async () => {
+      const d = await api.call({ action: 'read', sheet: 'a', tabs: 'D피클', limit: 3 });
+      const rows = (d && d.rows && d.rows['D피클']) || [];
+      return rows.length + '건';
+    });
+    host.appendChild(el('div', 'diag-info', '✗가 하나라도 있으면 그 줄의 메시지가 원인입니다. 토큰 불일치·배포 권한·시트 한도(429) 순서로 확인하세요.'));
   }
 
   function field(label, type, value, help, options, placeholder) {
@@ -4829,8 +5069,9 @@
   }
 
   /* ───────── 모드 ───────── */
+  // 예전에는 무조건 setConn(true)로 '연결됨'을 먼저 띄웠다 — 실제 읽기가 실패해도 초록불이 남았다.
   function applyMode() {
-    setConn(true);
+    setConn(state.connOk);
     syncComposer();
   }
 
@@ -4963,26 +5204,37 @@
   }
 
   /* ───────── 시작 ───────── */
-  async function bootstrapData() {
+  async function bootstrapData(opts = {}) {
     const box = $('#messages');
     const kind = roomById(state.roomId).kind;
     const panelRoom = kind === 'office' || kind === 'workflow' || kind === 'chanmap';
     if (!state.rooms[state.roomId] && !panelRoom) {
       box.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
     }
+    clearReadCache();
+    state.readOk = false;
     // 탭 메타(링크·선택기용)
     try { await api.tabs('b'); await api.tabs('a'); } catch (e) { console.warn('tabs', e); }
-    for (const room of ROOMS) {
-      try {
-        if (room.id === state.roomId) continue;
-        if (!state.rooms[room.id]) await loadRoom(room, { limit: 30 });
-      } catch (e) { console.warn(room.id, e); }
-    }
+
+    // ① 지금 보고 있는 방부터 읽어 화면을 채운다 — 다른 방이 실패해도 화면이 비지 않는다.
+    let curErr = null;
     try {
-      await loadRoom(roomById(state.roomId), { limit: 80 });
+      await loadRoom(roomById(state.roomId), { fresh: opts.fresh });
     } catch (e) {
+      curErr = e;
+      state.roomErr[state.roomId] = (e && e.message) || '불러오지 못했습니다.';
       console.error(e);
-      toast(e.message || '불러오지 못했습니다.', true);
+    }
+    // ② 나머지 방은 같은 시트를 다시 요청하지 않고 방금 받은 기록을 나눠 쓴다(시트당 1회).
+    for (const room of ROOMS) {
+      if (room.id === state.roomId) continue;
+      if (state.rooms[room.id]) continue;
+      try {
+        await loadRoom(room, { fresh: opts.fresh });
+      } catch (e) {
+        state.roomErr[room.id] = (e && e.message) || '불러오지 못했습니다.';
+        console.warn(room.id, e);
+      }
     }
     if (kind === 'office') renderOffice();
     else if (kind === 'workflow') renderWorkflow();
@@ -4992,7 +5244,13 @@
     renderChatHead();
     markSeen(state.roomId);
     if (!panelRoom) scrollToBottom(true);
-    applyMode();
+    if (curErr) {
+      showLoadError((curErr && curErr.message) || '불러오지 못했습니다.');
+      toast((curErr && curErr.message) || '불러오지 못했습니다.', true);
+    } else {
+      hideLoadError();
+    }
+    connAfterLoad(curErr);
     schedulePoll();
   }
 
@@ -5049,7 +5307,12 @@
     if (state.view === 'office') renderOffice();
     else if (state.view === 'workflow') renderWorkflow();
     else if (state.view === 'chanmap') renderChanMap();
-    bootstrapData();
+    bootstrapData().then(() => {
+      // 첫 읽기가 네트워크 때문에 실패하면 한 번만 자동으로 다시 시도한다(성공하면 배너가 지워진다).
+      if (api.isLive() && state.connOk === false) {
+        setTimeout(() => { if (state.connOk === false) bootstrapData({ fresh: true }); }, 4000);
+      }
+    });
     // 토큰이 없으면 빈 화면에 갇히므로 설정 창을 바로 열어 준다.
     if (window.SADAN_GAS_MODE && !state.config.token) {
       setTimeout(() => { if (!state.config.token) openSettings(); }, 900);

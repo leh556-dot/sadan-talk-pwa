@@ -73,6 +73,7 @@ svg { display: block; }
 .conn.demo { color: var(--orange); }
 .conn.live { color: var(--green); }
 .conn.off { color: var(--red); }
+.conn.wait { color: var(--sub); }
 .side-actions { display: flex; gap: 2px; flex: none; }
 
 .icon-btn {
@@ -386,6 +387,25 @@ svg { display: block; }
 .btn.ghost { background: var(--line-2); color: var(--ink-2); }
 .btn.danger { background: rgba(240, 68, 82, .1); color: var(--red); }
 .btn.small { height: 36px; font-size: 13px; border-radius: 10px; }
+
+/* 시트를 못 읽었을 때의 안내 카드 */
+.room-err { color: var(--red); }
+.load-err {
+  margin: 10px 12px 0; padding: 12px 14px; border-radius: 14px;
+  background: #FFF2F1; border: 1px solid #FFCFCB; color: #8C1D18;
+  font-size: 13px; line-height: 1.5;
+}
+.load-err .le-title { font-weight: 800; margin-bottom: 4px; }
+.load-err .le-msg { word-break: break-word; opacity: .95; }
+.load-err .le-row { display: flex; gap: 8px; margin-top: 10px; }
+
+/* 연결 진단 */
+.diag-out { margin-top: 8px; }
+.diag-info { font-size: 12px; color: var(--sub); margin-top: 6px; word-break: break-all; }
+.diag-list { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.diag-row { font-size: 12.5px; padding: 6px 8px; border-radius: 8px; background: var(--line-2); }
+.diag-row.ok { color: #0B7A4B; background: #EAF8F1; }
+.diag-row.fail { color: #A81C26; background: #FFF1F0; }
 
 .field { margin: 12px 0; }
 .field label { display: block; font-size: 12.5px; font-weight: 800; color: var(--ink-2); margin-bottom: 6px; }
