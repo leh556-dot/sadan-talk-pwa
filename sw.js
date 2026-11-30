@@ -1,13 +1,13 @@
 /* 사단 통합 톡 — 서비스 워커 (앱 셸 오프라인 캐시)
  * 시트 API(Apps Script) 요청은 캐시하지 않습니다. 항상 네트워크.
  */
-const VERSION = 'sadan-talk-v25-1';
+const VERSION = 'sadan-talk-v25-2';
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=25-1',
-  './app.js?v=25-1',
-  './demo/snapshot.js?v=25-1',
+  './styles.css?v=25-2',
+  './app.js?v=25-2',
+  './demo/snapshot.js?v=25-2',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',

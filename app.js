@@ -4316,7 +4316,7 @@
       connAfterLoad(null);
     } catch (err) {
       console.error(err);
-      toast(err.message || '불러오지 못했습니다.', true);
+      if (!opts.silent) toast(err.message || '불러오지 못했습니다.', true);
       state.roomErr[room.id] = err.message || '불러오지 못했습니다.';
       renderRooms();
       showLoadError(err.message || '불러오지 못했습니다.');
@@ -4799,6 +4799,10 @@
   // 연결 진단: ping → 탭 목록 → 실제 읽기까지 순서대로 찔러 보고 결과를 화면에 남긴다.
   async function diagnose(host) {
     host.innerHTML = '';
+    if (!api.isLive()) {
+      host.appendChild(el('div', 'diag-info', '데모 모드입니다 — 설정에서 Apps Script 웹앱 URL(/exec)을 넣고 데모를 끄면 진단할 수 있습니다.'));
+      return;
+    }
     const cfg = state.config;
     const head = el('div', 'diag-info');
     head.textContent = (cfg.gasUrl ? '웹앱 ' + cfg.gasUrl.replace(/^https?:\/\//, '').slice(0, 56) : '웹앱 URL 없음') +
